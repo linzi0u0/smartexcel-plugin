@@ -1,15 +1,17 @@
 import { useState } from 'react';
 import { t, LANG_LABELS, SUPPORTED_LANGS, type Lang } from '@/utils/i18n';
-import type { ActivationState } from '@/utils/activation';
-import { ArrowLeft, Check, Globe2, KeyRound, MousePointerClick } from 'lucide-react';
+import type { AccountState } from '@/utils/activation';
+import { ArrowLeft, Check, Globe2, LogOut, MousePointerClick, User } from 'lucide-react';
 
 interface SettingsPanelProps {
   lang: Lang;
   onLangChange: (lang: Lang) => void;
   onBack: () => void;
-  activation: ActivationState | null;
+  account: AccountState | null;
   showTableIcon: boolean;
   onShowTableIconChange: (show: boolean) => void;
+  onSignOut: () => Promise<void>;
+  onRequestUpgrade: () => void;
 }
 
 function SectionTitle({ icon, children }: { icon: React.ReactNode; children: React.ReactNode }) {
@@ -25,20 +27,33 @@ export default function SettingsPanel({
   lang,
   onLangChange,
   onBack,
-  activation,
+  account,
   showTableIcon,
   onShowTableIconChange,
+  onSignOut,
+  onRequestUpgrade,
 }: SettingsPanelProps) {
   const [copied, setCopied] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
 
   const copyDeviceId = async () => {
-    if (!activation?.deviceId) return;
+    if (!account?.deviceId) return;
     try {
-      await navigator.clipboard.writeText(activation.deviceId);
+      await navigator.clipboard.writeText(account.deviceId);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
       // Clipboard may be unavailable; the ID stays selectable.
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await onSignOut();
+    } finally {
+      setSigningOut(false);
     }
   };
 
@@ -57,6 +72,96 @@ export default function SettingsPanel({
       </div>
 
       <div className="space-y-6 p-5">
+        {/* Account */}
+        <section>
+          <SectionTitle icon={<User className="h-4 w-4" />}>
+            {t('accountSection', lang)}
+          </SectionTitle>
+          <div className="space-y-3 rounded-xl border border-line bg-white p-3.5">
+            {account ? (
+              account.loggedIn ? (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate text-sm font-medium text-ink">
+                      {account.email}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-medium ${
+                        account.unlimited
+                          ? 'bg-[#eef2e8] text-success'
+                          : 'bg-clay-soft text-clay'
+                      }`}
+                    >
+                      {account.licensed
+                        ? t('planPermanent', lang)
+                        : account.member
+                          ? t('planMember', lang, { plan: account.plan.toUpperCase() })
+                          : t('planFree', lang)}
+                    </span>
+                  </div>
+                  {!account.unlimited && (
+                    <div className="flex items-center justify-between gap-2 text-xs text-muted">
+                      <span>
+                        {account.freeRemaining > 0
+                          ? t('freeExportsLeft', lang, {
+                              n: account.freeRemaining,
+                              limit: account.freeLimit,
+                            })
+                          : t('freeExportsUsedUp', lang, { limit: account.freeLimit })}
+                      </span>
+                      <button
+                        onClick={onRequestUpgrade}
+                        className="shrink-0 font-medium text-clay hover:underline"
+                      >
+                        {t('upgradeButton', lang)}
+                      </button>
+                    </div>
+                  )}
+                  <div className="border-t border-line pt-2.5">
+                    <button
+                      onClick={handleSignOut}
+                      disabled={signingOut}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-line-strong bg-paper py-1.5 text-xs font-medium text-ink transition-colors hover:bg-subtle disabled:opacity-50"
+                    >
+                      <LogOut className="h-3.5 w-3.5 text-muted" />
+                      {signingOut ? t('signingOut', lang) : t('signOut', lang)}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="flex items-center justify-between gap-2 text-xs text-muted">
+                  <span>{t('notSignedIn', lang)}</span>
+                  <button
+                    onClick={onBack}
+                    className="font-medium text-clay hover:underline"
+                  >
+                    {t('signInButton', lang)}
+                  </button>
+                </div>
+              )
+            ) : (
+              <p className="py-1 text-center text-sm text-faint">—</p>
+            )}
+
+            {account?.deviceId && (
+              <div className="border-t border-line pt-2.5">
+                <div className="mb-1 flex items-center justify-between">
+                  <span className="text-[11px] text-muted">{t('deviceIdLabel', lang)}</span>
+                  <button
+                    onClick={copyDeviceId}
+                    className="text-[11px] text-clay hover:underline"
+                  >
+                    {copied ? t('copied', lang) : t('copy', lang)}
+                  </button>
+                </div>
+                <code className="block select-all break-all rounded-lg bg-subtle px-2.5 py-1.5 font-mono text-[10px] text-body">
+                  {account.deviceId}
+                </code>
+              </div>
+            )}
+          </div>
+        </section>
+
         {/* Page display */}
         <section>
           <SectionTitle icon={<MousePointerClick className="h-4 w-4" />}>
@@ -112,53 +217,6 @@ export default function SettingsPanel({
                 {LANG_LABELS[l]}
               </button>
             ))}
-          </div>
-        </section>
-
-        {/* Activation */}
-        <section>
-          <SectionTitle icon={<KeyRound className="h-4 w-4" />}>
-            {t('activationSection', lang)}
-          </SectionTitle>
-          <div className="space-y-3 rounded-xl border border-line bg-white p-3.5">
-            {activation ? (
-              <>
-                <div className="flex items-center justify-between gap-2">
-                  <span
-                    className={`rounded-md px-2 py-0.5 text-xs font-medium ${
-                      activation.activated
-                        ? 'bg-[#eef2e8] text-success'
-                        : 'bg-clay-soft text-clay'
-                    }`}
-                  >
-                    {activation.activated ? t('statusActivated', lang) : t('statusNotActivated', lang)}
-                  </span>
-                  {activation.activated && (
-                    <span className="text-xs text-muted">
-                      {activation.codeHint
-                        ? t('codeEnding', lang, { hint: activation.codeHint })
-                        : t('activatedByPurchase', lang)}
-                    </span>
-                  )}
-                </div>
-                <div>
-                  <div className="mb-1 flex items-center justify-between">
-                    <span className="text-xs text-muted">{t('deviceIdLabel', lang)}</span>
-                    <button
-                      onClick={copyDeviceId}
-                      className="text-xs text-clay hover:underline"
-                    >
-                      {copied ? t('copied', lang) : t('copy', lang)}
-                    </button>
-                  </div>
-                  <code className="block select-all break-all rounded-lg bg-subtle px-2.5 py-1.5 font-mono text-[11px] text-body">
-                    {activation.deviceId}
-                  </code>
-                </div>
-              </>
-            ) : (
-              <p className="py-1 text-center text-sm text-faint">—</p>
-            )}
           </div>
         </section>
       </div>

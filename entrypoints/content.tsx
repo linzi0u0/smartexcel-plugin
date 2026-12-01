@@ -15,7 +15,8 @@ import {
   prepareExportFile,
 } from '@/utils/excel-export';
 import { t } from '@/utils/i18n';
-import type { ExportAccessResult } from '@/utils/messaging';
+import { SMARTEXCEL_URL } from '@/utils/activation';
+import type { ExportAccessResult, PromptMode } from '@/utils/messaging';
 import { useExtensionStore } from '@/utils/store';
 import { theme } from '@/utils/theme';
 import '@/assets/styles/tailwind.css';
@@ -79,7 +80,7 @@ async function requestExportAccess(): Promise<ExportAccessResult> {
   const result = await safeSendRuntimeMessage<ExportAccessResult>({
     type: 'CHECK_EXPORT_ACCESS',
   });
-  return result ?? { allowed: false, reason: 'not_activated' };
+  return result ?? { allowed: false, reason: 'network_error' };
 }
 
 function findTableById(
@@ -150,8 +151,32 @@ export default defineContentScript({
 
     ui.mount();
 
-    // No window postMessage listener: activation state comes only from the
-    // background worker, so web pages cannot change it.
+    // Only accept Google-login bridge tokens from the configured SmartExcel
+    // origin (https://smarterexcel.com in production), and verify server-side
+    // in the background worker before storing anything.
+    const allowedOrigin = (() => {
+      try {
+        return new URL(SMARTEXCEL_URL).origin;
+      } catch {
+        return 'https://smarterexcel.com';
+      }
+    })();
+
+    window.addEventListener('message', (event: MessageEvent) => {
+      if (event.source !== window || event.origin !== allowedOrigin) {
+        return;
+      }
+      if (event.data?.type !== 'SE_PLUGIN_AUTH') {
+        return;
+      }
+      const token = event.data?.data?.token;
+      if (typeof token === 'string' && token.trim()) {
+        void safeSendRuntimeMessage({
+          type: 'COMPLETE_EXTERNAL_LOGIN',
+          payload: { token },
+        });
+      }
+    });
 
     const reportContextTarget = (target: HTMLElement | null) => {
       const hoveredTable = findClosestTableElement(target);
@@ -308,9 +333,23 @@ export default defineContentScript({
           break;
         }
 
+        case 'SHOW_TOAST': {
+          const msg =
+            message.payload?.message === 'offline_free'
+              ? t('exportOfflineFreeHint', lang)
+              : String(message.payload?.message ?? '');
+          if (msg) showPageToast(msg, 3200);
+          sendResponse({ ok: true });
+          break;
+        }
+
         case 'SHOW_ACTIVATION_PROMPT': {
           hidePageToast();
-          window.dispatchEvent(new CustomEvent(ACTIVATION_PROMPT_EVENT));
+          const mode: PromptMode =
+            message.payload?.mode === 'upgrade' ? 'upgrade' : 'login';
+          window.dispatchEvent(
+            new CustomEvent(ACTIVATION_PROMPT_EVENT, { detail: { mode } }),
+          );
           sendResponse({ ok: true });
           break;
         }

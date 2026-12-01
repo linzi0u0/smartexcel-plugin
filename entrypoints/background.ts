@@ -1,10 +1,16 @@
 import {
-  activateDevice,
   checkStatusNow,
+  completeExternalLogin,
+  consumeExportOnServer,
   createPaymentQr,
-  getActivationState,
+  getAccountState,
   getDeviceId,
-  refreshActivationIfStale,
+  redeemActivationCode,
+  refreshStatusIfStale,
+  signInWithEmail,
+  signOutAccount,
+  signUpWithEmail,
+  SMARTEXCEL_URL,
   waitForPayment,
 } from '@/utils/activation';
 import {
@@ -30,7 +36,7 @@ type PendingContextExport = {
   format: 'xlsx' | 'csv';
 };
 
-/** A blocked context-menu export is resumed after activation only this long. */
+/** A blocked context-menu export is resumed after login/upgrade only this long. */
 const PENDING_EXPORT_TTL_MS = 10 * 60 * 1000;
 
 type PreparedExportResponse = {
@@ -108,24 +114,12 @@ function createContextMenus() {
 }
 
 /**
- * Check whether this device may export right now.
- *
- * A cached activation is trusted immediately (and re-checked in the
- * background when stale). A locked device asks the server first, so an
- * activation made elsewhere is picked up without reopening the popup.
+ * Server-side export gate: consumes 1 free export for non-paid accounts,
+ * never consumes for permanent/pro/max accounts; offline allowed only for
+ * cached permanent/pro/max accounts.
  */
 async function checkExportAccess(): Promise<ExportAccessResult> {
-  const cached = await getActivationState();
-  if (cached.activated) {
-    void refreshActivationIfStale();
-    return { allowed: true };
-  }
-
-  await refreshActivationIfStale();
-  const current = await getActivationState();
-  return current.activated
-    ? { allowed: true }
-    : { allowed: false, reason: 'not_activated' };
+  return consumeExportOnServer();
 }
 
 async function prepareContextExportFile(
@@ -182,16 +176,24 @@ async function sendToFrame(
   }
 }
 
-/**
- * Run a context-menu export. When the device is not activated the page shows
- * the activation prompt and the export is kept, so a successful activation
- * finishes it.
- */
 async function runContextExport(pending: PendingContextExport): Promise<void> {
   const access = await checkExportAccess();
   if (!access.allowed) {
+    if (access.reason === 'network_error') {
+      await sendToFrame(
+        pending.tabId,
+        { type: 'SHOW_TOAST', payload: { message: 'offline_free' } },
+        pending.frameId,
+      );
+      return;
+    }
     pendingContextExport = { ...pending, blockedAt: Date.now() };
-    await sendToFrame(pending.tabId, { type: 'SHOW_ACTIVATION_PROMPT' }, pending.frameId);
+    const mode = access.reason === 'free_limit_reached' ? 'upgrade' : 'login';
+    await sendToFrame(
+      pending.tabId,
+      { type: 'SHOW_ACTIVATION_PROMPT', payload: { mode } },
+      pending.frameId,
+    );
     return;
   }
 
@@ -211,7 +213,7 @@ async function runContextExport(pending: PendingContextExport): Promise<void> {
   );
 }
 
-/** After any activation: finish the context-menu export it blocked, if recent. */
+/** After sign-in or upgrade: finish the context-menu export it blocked, if recent. */
 function resumePendingContextExport() {
   const pending = pendingContextExport;
   if (!pending) return;
@@ -227,24 +229,18 @@ function resumePendingContextExport() {
 export default defineBackground(() => {
   createContextMenus();
 
-  // Create the device ID early and refresh a stale activation on start.
   void getDeviceId()
-    .then(() => refreshActivationIfStale())
-    .catch((error) => console.error('activation start-up check failed:', error));
+    .then(() => refreshStatusIfStale())
+    .catch((error) => console.error('account start-up check failed:', error));
 
   browser.runtime.onInstalled.addListener(() => {
     createContextMenus();
   });
 
   browser.runtime.onStartup.addListener(() => {
-    void refreshActivationIfStale();
+    void refreshStatusIfStale();
   });
 
-  // A shown payment QR holds a port open. The wait loop long-polls the
-  // website for the port's current order; paying activates this device on
-  // the server, popup and overlay follow the storage change, and a blocked
-  // context-menu export is finished here. Closing the card disconnects the
-  // port: the request is aborted and the status is checked one last time.
   browser.runtime.onConnect.addListener((port) => {
     if (port.name !== PAYMENT_WAIT_PORT) return;
     let current: AbortController | null = null;
@@ -254,7 +250,7 @@ export default defineBackground(() => {
     };
     port.onMessage.addListener((raw: unknown) => {
       const message = raw as PaymentWaitPortMessage | null;
-      if (message?.type === 'PING') return; // keeps the worker alive
+      if (message?.type === 'PING') return;
       stop();
       if (message?.type !== 'WATCH' || !message.orderId) return;
       const controller = new AbortController();
@@ -274,9 +270,9 @@ export default defineBackground(() => {
     port.onDisconnect.addListener(() => {
       stop();
       void checkStatusNow()
-        .then(() => getActivationState())
+        .then(() => getAccountState())
         .then((state) => {
-          if (state.activated) resumePendingContextExport();
+          if (state.unlimited) resumePendingContextExport();
         })
         .catch((error) => console.error('final payment status check failed:', error));
     });
@@ -291,6 +287,77 @@ export default defineBackground(() => {
           isHeaderContext: Boolean(message.payload?.isHeaderContext),
         });
       }
+      sendResponse({ ok: true });
+      return true;
+    }
+
+    if (message.type === 'SIGN_IN') {
+      signInWithEmail(
+        String(message.payload?.email ?? ''),
+        String(message.payload?.password ?? ''),
+      )
+        .then((result) => {
+          sendResponse(result);
+          if (result.ok && (result.state.unlimited || result.state.freeRemaining > 0)) {
+            resumePendingContextExport();
+          }
+        })
+        .catch((error) => {
+          console.error('sign-in failed:', error);
+          sendResponse({ ok: false, error: 'network_error' });
+        });
+      return true;
+    }
+
+    if (message.type === 'SIGN_UP') {
+      signUpWithEmail(
+        String(message.payload?.email ?? ''),
+        String(message.payload?.password ?? ''),
+        typeof message.payload?.name === 'string' ? message.payload.name : undefined,
+      )
+        .then((result) => {
+          sendResponse(result);
+          if (result.ok && (result.state.unlimited || result.state.freeRemaining > 0)) {
+            resumePendingContextExport();
+          }
+        })
+        .catch((error) => {
+          console.error('sign-up failed:', error);
+          sendResponse({ ok: false, error: 'network_error' });
+        });
+      return true;
+    }
+
+    if (message.type === 'SIGN_OUT') {
+      pendingContextExport = null;
+      signOutAccount()
+        .then(sendResponse)
+        .catch((error) => {
+          console.error('sign-out failed:', error);
+          sendResponse(null);
+        });
+      return true;
+    }
+
+    if (message.type === 'COMPLETE_EXTERNAL_LOGIN') {
+      completeExternalLogin(String(message.payload?.token ?? ''))
+        .then((result) => {
+          sendResponse(result);
+          if (result.ok && (result.state.unlimited || result.state.freeRemaining > 0)) {
+            resumePendingContextExport();
+          }
+        })
+        .catch((error) => {
+          console.error('complete external login failed:', error);
+          sendResponse({ ok: false, error: 'network_error' });
+        });
+      return true;
+    }
+
+    if (message.type === 'OPEN_GOOGLE_LOGIN') {
+      const locale = message.payload?.lang === 'en' ? 'en' : 'zh';
+      const url = `${SMARTEXCEL_URL}/${locale}/plugin-auth/bridge?auth=login`;
+      void browser.tabs.create({ url });
       sendResponse({ ok: true });
       return true;
     }
@@ -311,40 +378,37 @@ export default defineBackground(() => {
         .then(sendResponse)
         .catch((error) => {
           console.error('check export access failed:', error);
-          sendResponse({ allowed: false, reason: 'not_activated' });
+          sendResponse({ allowed: false, reason: 'network_error' });
         });
       return true;
     }
 
     if (message.type === 'ACTIVATE') {
-      activateDevice(String(message.payload?.code ?? ''))
+      redeemActivationCode(String(message.payload?.code ?? ''))
         .then((result) => {
           sendResponse(result);
           if (result.ok) resumePendingContextExport();
         })
         .catch((error) => {
-          console.error('activate failed:', error);
+          console.error('redeem code failed:', error);
           sendResponse({ ok: false, error: 'network_error' });
         });
       return true;
     }
 
-    // Activation state for the popup; a stale cache is refreshed in the
-    // background and the popup follows the storage change.
     if (message.type === 'GET_STATE') {
-      getActivationState()
+      getAccountState()
         .then((state) => {
           sendResponse(state);
-          void refreshActivationIfStale();
+          void refreshStatusIfStale();
         })
         .catch((error) => {
-          console.error('get activation state failed:', error);
+          console.error('get account state failed:', error);
           sendResponse(null);
         });
       return true;
     }
 
-    // Every sender is our own code; unknown types get no answer.
     sendResponse(undefined);
     return true;
   });

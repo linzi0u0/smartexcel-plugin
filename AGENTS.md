@@ -4,14 +4,13 @@ This file is for the `smartexcel-plugin` browser extension repo only.
 
 The plugin is coupled to the sibling website repo `../smartexcel` (Next.js, `/api/plugin/*`). The extension exports tables locally; the website only decides whether **this device** is activated. If a task changes activation, the Buy/payment entry or the activation API, validate the website repo too.
 
-## Access model (keep both repos consistent)
+## Access model (0.3.0+, keep both repos consistent)
 
-- **No login, no accounts.** The extension identifies the device, never a user. There is no login ticket, `auth/me`, account UI or free trial in the extension.
-- **Device ID:** a random UUID created on first run (`utils/activation.ts` → `getDeviceId`), kept in `storage.local` and mirrored to `storage.sync` so a reinstall on the same browser profile keeps it.
-- **Activated or not.** An activated device exports without limits; a locked device blocks every export with an "Enter activation code" card plus a "Buy" button (popup and in-page prompt).
-- **Activation codes are single-use.** A code activates one device, once. The same code on the same device again is fine (idempotent); a code that was unbound by an admin can never be used again. Admins generate codes on smarterexcel.com.
-- **Buying activates the device directly, without a code, a login or a web page.** "Buy" shows a XorPay QR (WeChat Pay or Alipay, ¥9.9, one-time, separate from website credits) inside the card; the order is created on click and bound to the device id, and the XorPay notify activates that device on the server. Domestic only: the extension has no Stripe / USD path and never opens `/plugin-payment` (that page needs a website login).
-- **Already-active device + new code:** the server keeps the existing activation and does not use the code; the response has `alreadyActivated: true`. The extension shows "This device is already activated" and keeps the existing code hint (or "Activated by purchase").
+- **Account login required.** Users sign in or sign up with email + password inside the extension (popup or blocked-export card) via `POST /api/plugin/auth/sign-in` and `POST /api/plugin/auth/sign-up` (Bearer token stored in `se_auth_token`). Secondary option: "Open smarterexcel.com to sign in with Google" via `/{zh|en}/plugin-auth/bridge?auth=login` — `content.tsx` accepts `SE_PLUGIN_AUTH` ONLY from `new URL(SMARTEXCEL_URL).origin` and verifies the token server-side before saving.
+- **5 free exports per account.** Every export (hover, right-click, popup, Export All) calls `POST /api/plugin/account/consume-export` on the server first. Non-paid accounts consume 1 free export until 0 left, then show the upgrade card (0/5 remaining, ¥9.9 XorPay QR, "Already have a code?").
+- **Permanent unlimited (¥9.9 / code / pro·max member).** Paying ¥9.9 via in-extension XorPay QR (WeChat Pay / Alipay, long-poll `/api/plugin/payment/wait`) or redeeming a single-use activation code (`POST /api/plugin/account/redeem-code`) unlocks the **account** permanently on every device. Website `pro`/`max` members export unlimited. Offline: cached paid/member accounts keep working; free accounts cannot export offline.
+- **0.2.x device transfer:** `se_device_id` (UUID in `storage.local` + `storage.sync`) is sent on sign-in/sign-up/status so any 0.2.x paid/activated device automatically transfers its activation to the first signed-in account.
+- **Settings:** shows account email, free exports left or "永久版 / Permanent", sign out (`POST /api/plugin/auth/sign-out`), table-icon toggle (`se_show_table_icon`), language (`zh`/`en`), and device ID.
 
 The production `.env.local` points `WXT_SMARTEXCEL_URL` at `https://smarterexcel.com`. When the variable is unset, production builds (`wxt build` / `wxt zip`) use `https://smarterexcel.com` and only dev mode (`npm run dev*`) falls back to `http://localhost:42100`; the single source of truth is `SMARTEXCEL_URL` in `utils/activation.ts`. Never call `api.smarterexcel.com` or `/v1/*`.
 

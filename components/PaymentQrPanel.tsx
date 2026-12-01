@@ -9,6 +9,7 @@ import type { PaymentPayType } from '@/utils/activation';
 const QR_SIZE = 176;
 
 const ERROR_KEYS: Record<PaymentQrPanelError, TranslationKey> = {
+  unauthorized: 'payErrUnauthorized',
   network_error: 'payErrNetwork',
   server_error: 'payErrServer',
   rate_limited: 'payErrRateLimited',

@@ -15,8 +15,13 @@ export interface PreparedExportFile {
 
 export type ExportAccessResult = {
   allowed: boolean;
-  reason?: 'not_activated';
+  reason?: 'not_logged_in' | 'free_limit_reached' | 'network_error';
+  unlimited?: boolean;
+  freeRemaining?: number;
+  offline?: boolean;
 };
+
+export type PromptMode = 'login' | 'upgrade';
 
 /** Messages handled by the content script. */
 export type TabMessage =
@@ -27,23 +32,22 @@ export type TabMessage =
   | { type: 'PREPARE_CONTEXT_EXPORT'; payload: { tableId?: string | null; format: 'xlsx' | 'csv' } }
   | { type: 'SHOW_EXPORT_FEEDBACK'; payload: { format: 'xlsx' | 'csv' } }
   | { type: 'SHOW_EXPORT_PROGRESS'; payload?: { message?: string } }
-  | { type: 'SHOW_ACTIVATION_PROMPT'; payload?: never };
+  | { type: 'SHOW_TOAST'; payload: { message: string } }
+  | { type: 'SHOW_ACTIVATION_PROMPT'; payload?: { mode?: PromptMode } };
 
 /** Messages handled by the background worker, with their responses. */
 export type RuntimeMessage =
   | { type: 'SET_CONTEXT_TABLE'; payload: { tableId: string | null; isHeaderContext: boolean } }
+  | { type: 'SIGN_IN'; payload: { email: string; password: string } } // → AuthResult
+  | { type: 'SIGN_UP'; payload: { email: string; password: string; name?: string } } // → AuthResult
+  | { type: 'SIGN_OUT'; payload?: never } // → AccountState
+  | { type: 'COMPLETE_EXTERNAL_LOGIN'; payload: { token: string } } // → AuthResult
+  | { type: 'OPEN_GOOGLE_LOGIN'; payload?: { lang?: 'zh' | 'en' } } // → { ok: true }
   | { type: 'CREATE_PAYMENT_QR'; payload: { payType: 'native' | 'alipay' } } // → PaymentQrResult
   | { type: 'CHECK_EXPORT_ACCESS'; payload?: never } // → ExportAccessResult
   | { type: 'ACTIVATE'; payload: { code: string } } // → ActivateResult
-  | { type: 'GET_STATE'; payload?: never }; // → ActivationState | null
+  | { type: 'GET_STATE'; payload?: never }; // → AccountState | null
 
-/**
- * `runtime.connect` port held open while a payment QR shows (popup or
- * in-page card). Page → background: WATCH an order (replaces the previous
- * one), IDLE (no QR right now), PING (every ~20 s, keeps the service worker
- * alive during a held request). Background → page: PAID or EXPIRED (the order
- * needs a new QR). Disconnecting stops the wait.
- */
 export const PAYMENT_WAIT_PORT = 'payment-wait';
 
 export type PaymentWaitPortMessage =

@@ -15,21 +15,22 @@ import {
 import { exportToExcel } from '@/utils/excel-export';
 import { SHOW_TABLE_ICON_KEY, useExtensionStore } from '@/utils/store';
 import { t, type Lang } from '@/utils/i18n';
-import type { ExportAccessResult } from '@/utils/messaging';
+import type { ExportAccessResult, PromptMode } from '@/utils/messaging';
 import { theme } from '@/utils/theme';
 import { useActivationForm } from '@/utils/use-activation';
+import { AuthForm } from '@/components/AuthForm';
 import { PaymentQrPanel } from '@/components/PaymentQrPanel';
-import type { ActivationState } from '@/utils/activation';
+import type { AccountState } from '@/utils/activation';
 import { ChevronRight, FileSpreadsheet, KeyRound, Table2, X } from 'lucide-react';
 
-/** Window event the content script fires to open the activation prompt. */
+/** Window event the content script fires to open the login / upgrade prompt. */
 export const ACTIVATION_PROMPT_EVENT = 'smartexcel:activation-prompt';
 
 async function requestExportAccess(): Promise<ExportAccessResult> {
   const result = await safeSendRuntimeMessage<ExportAccessResult>({
     type: 'CHECK_EXPORT_ACCESS',
   });
-  return result ?? { allowed: false, reason: 'not_activated' };
+  return result ?? { allowed: false, reason: 'network_error' };
 }
 
 interface FloatingButton {
@@ -55,8 +56,6 @@ function getVisibleFabX(bounds: { left: number; right: number }) {
   const visibleLeft = Math.max(bounds.left, viewportLeft);
   const visibleRight = Math.min(bounds.right, viewportRight);
 
-  // When a wide table overflows horizontally, anchor the button to the
-  // visible portion instead of the table's absolute right edge.
   const anchorRight = visibleRight > visibleLeft ? visibleRight : viewportRight;
   const minX = FAB_MARGIN;
   const maxX = Math.max(FAB_MARGIN, window.innerWidth - FAB_SIZE - FAB_MARGIN);
@@ -76,10 +75,10 @@ export default function TableOverlay() {
   });
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState('');
-  const [promptOpen, setPromptOpen] = useState(false);
+  const [promptMode, setPromptMode] = useState<PromptMode | null>(null);
   const pendingExport = useRef<PendingExport | null>(null);
-  const promptOpenRef = useRef(false);
-  promptOpenRef.current = promptOpen;
+  const promptModeRef = useRef<PromptMode | null>(null);
+  promptModeRef.current = promptMode;
   const hideTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const fabRef = useRef<HTMLDivElement>(null);
@@ -87,10 +86,9 @@ export default function TableOverlay() {
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(''), 2200);
+    toastTimer.current = setTimeout(() => setToast(''), 2600);
   }, []);
 
-  // Follow language and table-icon changes made in the popup, on every open page.
   useEffect(() => {
     if (!isExtensionContextValid()) {
       setContextValid(false);
@@ -116,7 +114,7 @@ export default function TableOverlay() {
       setContextValid(valid);
       if (!valid) {
         setMenuOpen(false);
-        setPromptOpen(false);
+        setPromptMode(null);
         setFab((prev) => ({ ...prev, visible: false }));
       }
     }, 1000);
@@ -125,9 +123,10 @@ export default function TableOverlay() {
   }, []);
 
   useEffect(() => {
-    const openPrompt = () => {
+    const openPrompt = (event: Event) => {
       pendingExport.current = null;
-      setPromptOpen(true);
+      const detail = (event as CustomEvent<{ mode?: PromptMode }>).detail;
+      setPromptMode(detail?.mode === 'upgrade' ? 'upgrade' : 'login');
     };
     window.addEventListener(ACTIVATION_PROMPT_EVENT, openPrompt);
     return () => window.removeEventListener(ACTIVATION_PROMPT_EVENT, openPrompt);
@@ -210,6 +209,26 @@ export default function TableOverlay() {
     [lang, showToast],
   );
 
+  const attemptPendingExport = useCallback(async () => {
+    const pending = pendingExport.current;
+    if (!pending) return;
+    const access = await requestExportAccess();
+    if (access.allowed) {
+      pendingExport.current = null;
+      promptModeRef.current = null;
+      setPromptMode(null);
+      runExport(pending);
+      return;
+    }
+    if (access.reason === 'free_limit_reached') {
+      setPromptMode('upgrade');
+    } else if (access.reason === 'network_error') {
+      pendingExport.current = null;
+      setPromptMode(null);
+      showToast(t('exportOfflineFreeHint', lang));
+    }
+  }, [lang, runExport, showToast]);
+
   const handleExport = useCallback(
     async (format: 'xlsx' | 'csv') => {
       if (!fab.table || !isExtensionContextValid()) {
@@ -223,48 +242,77 @@ export default function TableOverlay() {
       const request = { table: fab.table, format };
       const result = await requestExportAccess();
       if (!result.allowed) {
+        if (result.reason === 'network_error') {
+          showToast(t('exportOfflineFreeHint', lang));
+          return;
+        }
         pendingExport.current = request;
-        setPromptOpen(true);
+        setPromptMode(result.reason === 'free_limit_reached' ? 'upgrade' : 'login');
         return;
       }
       runExport(request);
     },
-    [fab.table, runExport],
+    [fab.table, lang, runExport, showToast],
   );
 
-  const handleActivated = useCallback((alreadyActivated = false) => {
-    // The form and the storage listener can both report one activation.
-    if (!promptOpenRef.current) return;
-    promptOpenRef.current = false;
-    setPromptOpen(false);
-    const pending = pendingExport.current;
-    pendingExport.current = null;
-    if (pending) {
-      runExport(pending);
-    } else {
-      showToast(t(alreadyActivated ? 'alreadyActivated' : 'activationSuccess', lang));
-    }
-  }, [lang, runExport, showToast]);
+  const handleAuthSuccess = useCallback(
+    (state: AccountState, transferredFromDevice: boolean) => {
+      if (transferredFromDevice) {
+        showToast(t('deviceTransferredNotice', lang));
+      }
+      if (!state.unlimited && state.freeRemaining <= 0) {
+        setPromptMode('upgrade');
+        return;
+      }
+      if (pendingExport.current) {
+        void attemptPendingExport();
+      } else {
+        setPromptMode(null);
+      }
+    },
+    [attemptPendingExport, lang, showToast],
+  );
 
-  // Activated without the code form (paid in another tab): close the prompt
-  // and finish the blocked export. A code activation also writes the code
-  // hint and is handled by the form itself; the short delay lets the form's
-  // answer (which knows "already activated") arrive first.
+  const handleActivated = useCallback(
+    (alreadyActivated = false) => {
+      if (!promptModeRef.current) return;
+      promptModeRef.current = null;
+      setPromptMode(null);
+      const pending = pendingExport.current;
+      pendingExport.current = null;
+      if (pending) {
+        runExport(pending);
+      } else {
+        showToast(t(alreadyActivated ? 'alreadyActivated' : 'activationSuccess', lang));
+      }
+    },
+    [lang, runExport, showToast],
+  );
+
+  // Follow payment unlock or external Google login while prompt is open.
   useEffect(() => {
     if (!isExtensionContextValid()) return;
     const handler = (changes: Record<string, { newValue?: unknown; oldValue?: unknown }>) => {
-      const activated = changes.se_activated;
       if (
-        activated?.newValue === true &&
-        activated.oldValue !== true &&
-        !changes.se_activation_code_hint &&
-        promptOpenRef.current
+        changes.se_licensed?.newValue === true &&
+        changes.se_licensed.oldValue !== true &&
+        promptModeRef.current === 'upgrade'
       ) {
-        setTimeout(() => handleActivated(), 1000);
+        setTimeout(() => handleActivated(), 600);
+      } else if (
+        changes.se_auth_token?.newValue &&
+        !changes.se_auth_token.oldValue &&
+        promptModeRef.current === 'login'
+      ) {
+        if (pendingExport.current) {
+          setTimeout(() => void attemptPendingExport(), 400);
+        } else {
+          setPromptMode(null);
+        }
       }
     };
     return safeAddStorageChangedListener(handler);
-  }, [handleActivated]);
+  }, [attemptPendingExport, handleActivated]);
 
   if (!contextValid) return null;
 
@@ -337,15 +385,17 @@ export default function TableOverlay() {
                 fontFamily: theme.fontSans,
               }}
             >
-              <div style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                padding: '12px 16px',
-                borderBottom: `1px solid ${theme.line}`,
-                fontSize: '12px',
-                color: theme.muted,
-              }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  padding: '12px 16px',
+                  borderBottom: `1px solid ${theme.line}`,
+                  fontSize: '12px',
+                  color: theme.muted,
+                }}
+              >
                 <Table2 size={14} color={theme.faint} />
                 <span>
                   {fab.table ? t('rowsCols', lang, { r: fab.table.rowCount, c: fab.table.colCount }) : ''}
@@ -372,26 +422,40 @@ export default function TableOverlay() {
         </div>
       )}
 
-      {promptOpen && (
-        <ActivationPrompt
+      {promptMode && (
+        <BlockedExportPrompt
           lang={lang}
+          mode={promptMode}
           onClose={() => {
             pendingExport.current = null;
-            setPromptOpen(false);
+            setPromptMode(null);
           }}
+          onAuthSuccess={handleAuthSuccess}
           onActivated={(_state, alreadyActivated) => handleActivated(alreadyActivated)}
         />
       )}
 
       {toast && (
-        <div style={{
-          position: 'fixed', bottom: '24px', left: '50%', transform: 'translateX(-50%)',
-          backgroundColor: theme.ink, color: theme.paper, padding: '10px 18px',
-          borderRadius: '12px', fontSize: '13px', lineHeight: 1.4, boxShadow: theme.shadowLift,
-          zIndex: 2147483647, animation: 'smartexcel-fadein 0.2s ease',
-          pointerEvents: 'auto', fontFamily: theme.fontSans,
-          whiteSpace: 'nowrap',
-        }}>
+        <div
+          style={{
+            position: 'fixed',
+            bottom: '24px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            backgroundColor: theme.ink,
+            color: theme.paper,
+            padding: '10px 18px',
+            borderRadius: '12px',
+            fontSize: '13px',
+            lineHeight: 1.4,
+            boxShadow: theme.shadowLift,
+            zIndex: 2147483647,
+            animation: 'smartexcel-fadein 0.2s ease',
+            pointerEvents: 'auto',
+            fontFamily: theme.fontSans,
+            whiteSpace: 'nowrap',
+          }}
+        >
           {toast}
         </div>
       )}
@@ -406,7 +470,13 @@ export default function TableOverlay() {
   );
 }
 
-function MenuItem({ icon, label, sublabel, primary, onClick }: {
+function MenuItem({
+  icon,
+  label,
+  sublabel,
+  primary,
+  onClick,
+}: {
   icon: ReactNode;
   label: string;
   sublabel?: string;
@@ -417,14 +487,28 @@ function MenuItem({ icon, label, sublabel, primary, onClick }: {
     <button
       onClick={onClick}
       style={{
-        width: '100%', display: 'flex', alignItems: 'center', gap: '10px',
-        padding: '9px 10px', backgroundColor: 'transparent', border: 'none',
-        borderRadius: '10px', cursor: 'pointer', fontSize: '13px', color: theme.ink,
-        transition: 'background-color 0.12s', textAlign: 'left',
-        fontFamily: theme.fontSans, pointerEvents: 'auto',
+        width: '100%',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '10px',
+        padding: '9px 10px',
+        backgroundColor: 'transparent',
+        border: 'none',
+        borderRadius: '10px',
+        cursor: 'pointer',
+        fontSize: '13px',
+        color: theme.ink,
+        transition: 'background-color 0.12s',
+        textAlign: 'left',
+        fontFamily: theme.fontSans,
+        pointerEvents: 'auto',
       }}
-      onMouseOver={(e) => { e.currentTarget.style.backgroundColor = theme.subtle; }}
-      onMouseOut={(e) => { e.currentTarget.style.backgroundColor = 'transparent'; }}
+      onMouseOver={(e) => {
+        e.currentTarget.style.backgroundColor = theme.subtle;
+      }}
+      onMouseOut={(e) => {
+        e.currentTarget.style.backgroundColor = 'transparent';
+      }}
     >
       <span
         style={{
@@ -448,19 +532,29 @@ function MenuItem({ icon, label, sublabel, primary, onClick }: {
   );
 }
 
-/** In-page "Enter activation code" card shown when an export is blocked. */
-function ActivationPrompt({ lang, onClose, onActivated }: {
+/** In-page floating dialog shown when an export is blocked (not logged in, or 0 free left). */
+function BlockedExportPrompt({
+  lang,
+  mode,
+  onClose,
+  onAuthSuccess,
+  onActivated,
+}: {
   lang: Lang;
+  mode: PromptMode;
   onClose: () => void;
-  onActivated: (state: ActivationState, alreadyActivated: boolean) => void;
+  onAuthSuccess: (state: AccountState, transferredFromDevice: boolean) => void;
+  onActivated: (state: AccountState, alreadyActivated: boolean) => void;
 }) {
   const { code, setCode, busy, error, submit } = useActivationForm(lang, onActivated);
   const inputRef = useRef<HTMLInputElement>(null);
-  const [buying, setBuying] = useState(false);
+  const emailRef = useRef<HTMLInputElement>(null);
+  const [upgradeView, setUpgradeView] = useState<'qr' | 'code'>('qr');
 
   useEffect(() => {
-    if (!buying) inputRef.current?.focus();
-  }, [buying]);
+    if (mode === 'login') emailRef.current?.focus();
+    else if (upgradeView === 'code') inputRef.current?.focus();
+  }, [mode, upgradeView]);
 
   const buttonBase: CSSProperties = {
     height: '38px',
@@ -476,7 +570,7 @@ function ActivationPrompt({ lang, onClose, onActivated }: {
     <div
       role="dialog"
       aria-modal="false"
-      aria-label={t('activationTitle', lang)}
+      aria-label={mode === 'login' ? t('loginTitle', lang) : t('upgradeTitle', lang)}
       onKeyDown={(e) => {
         e.stopPropagation();
         if (e.key === 'Escape') onClose();
@@ -485,7 +579,7 @@ function ActivationPrompt({ lang, onClose, onActivated }: {
         position: 'fixed',
         right: '24px',
         bottom: '24px',
-        width: '340px',
+        width: '348px',
         boxSizing: 'border-box',
         padding: '22px 22px 20px',
         background: theme.paper,
@@ -504,37 +598,65 @@ function ActivationPrompt({ lang, onClose, onActivated }: {
         title={t('close', lang)}
         aria-label={t('close', lang)}
         style={{
-          position: 'absolute', top: '14px', right: '14px', width: '28px', height: '28px',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-          border: 'none', borderRadius: '8px', background: 'transparent',
-          color: theme.faint, cursor: 'pointer',
+          position: 'absolute',
+          top: '14px',
+          right: '14px',
+          width: '28px',
+          height: '28px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          border: 'none',
+          borderRadius: '8px',
+          background: 'transparent',
+          color: theme.muted,
+          cursor: 'pointer',
         }}
       >
-        <X size={16} />
+        <X size={15} />
       </button>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '8px' }}>
-        <span style={{
-          width: '30px', height: '30px', borderRadius: '9px',
-          display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-          background: theme.accentSoft, color: theme.accent,
-        }}>
-          <KeyRound size={16} />
-        </span>
-        <h2 style={{
-          margin: 0, fontFamily: theme.fontSerif, fontSize: '19px', fontWeight: 500,
-          color: theme.ink, letterSpacing: '-0.01em',
-        }}>
-          {t('activationRequired', lang)}
-        </h2>
-      </div>
-      {buying ? (
-        <div style={{ marginTop: '14px' }}>
-          <PaymentQrPanel lang={lang} onHaveCode={() => setBuying(false)} />
+      {mode === 'login' ? (
+        <AuthForm lang={lang} emailInputRef={emailRef} onSuccess={onAuthSuccess} />
+      ) : upgradeView === 'qr' ? (
+        <div>
+          <div
+            style={{
+              marginBottom: '10px',
+              padding: '6px 10px',
+              borderRadius: '8px',
+              background: theme.accentSoft,
+              color: theme.accent,
+              fontSize: '12px',
+              fontWeight: 500,
+            }}
+          >
+            {t('freeExportsUsedUp', lang, { limit: 5 })}
+          </div>
+          <PaymentQrPanel lang={lang} onHaveCode={() => setUpgradeView('code')} />
         </div>
       ) : (
-        <>
-          <p style={{ margin: '0 0 16px', fontSize: '13px', lineHeight: 1.6, color: theme.muted }}>
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
+            <span
+              style={{
+                width: '28px',
+                height: '28px',
+                borderRadius: '8px',
+                background: theme.accentSoft,
+                color: theme.accent,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <KeyRound size={14} />
+            </span>
+            <span style={{ fontFamily: theme.fontSerif, fontSize: '16px', fontWeight: 500, color: theme.ink }}>
+              {t('activationTitle', lang)}
+            </span>
+          </div>
+          <p style={{ margin: '0 0 12px', fontSize: '12px', lineHeight: 1.5, color: theme.muted }}>
             {t('activationIntro', lang)}
           </p>
 
@@ -553,12 +675,19 @@ function ActivationPrompt({ lang, onClose, onActivated }: {
               spellCheck={false}
               autoComplete="off"
               style={{
-                flex: 1, minWidth: 0, height: '38px', boxSizing: 'border-box',
-                padding: '0 12px', borderRadius: '10px', fontSize: '13px',
-                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-                letterSpacing: '0.04em', textTransform: 'uppercase',
-                color: theme.ink, background: theme.surface, outline: 'none',
+                flex: 1,
+                minWidth: 0,
+                height: '38px',
+                boxSizing: 'border-box',
+                borderRadius: '10px',
                 border: `1px solid ${error ? theme.danger : theme.lineStrong}`,
+                background: theme.surface,
+                padding: '0 12px',
+                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontSize: '13px',
+                color: theme.ink,
+                textTransform: 'uppercase',
+                outline: 'none',
               }}
             />
             <button
@@ -569,7 +698,7 @@ function ActivationPrompt({ lang, onClose, onActivated }: {
                 border: 'none',
                 background: busy ? theme.faint : theme.accent,
                 color: '#fff',
-                cursor: busy ? 'default' : 'pointer',
+                flexShrink: 0,
               }}
             >
               {busy ? t('activating', lang) : t('activateButton', lang)}
@@ -577,22 +706,31 @@ function ActivationPrompt({ lang, onClose, onActivated }: {
           </form>
 
           {error && (
-            <p role="alert" style={{ margin: '10px 0 0', fontSize: '12px', lineHeight: 1.5, color: theme.danger }}>
+            <p role="alert" style={{ margin: '8px 0 0', fontSize: '12px', color: theme.danger }}>
               {error}
             </p>
           )}
 
-          <div style={{
-            display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px',
-            marginTop: '18px', paddingTop: '14px', borderTop: `1px solid ${theme.line}`,
-          }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+              marginTop: '14px',
+              paddingTop: '12px',
+              borderTop: `1px solid ${theme.line}`,
+            }}
+          >
             <span style={{ fontSize: '12px', color: theme.muted }}>{t('noCodeYet', lang)}</span>
             <button
-              onClick={() => setBuying(true)}
+              type="button"
+              onClick={() => setUpgradeView('qr')}
               style={{
                 ...buttonBase,
                 height: '32px',
                 padding: '0 12px',
+                fontSize: '12px',
                 border: `1px solid ${theme.lineStrong}`,
                 background: theme.surface,
                 color: theme.ink,
@@ -601,7 +739,7 @@ function ActivationPrompt({ lang, onClose, onActivated }: {
               {t('buyActivation', lang)}
             </button>
           </div>
-        </>
+        </div>
       )}
     </div>
   );
