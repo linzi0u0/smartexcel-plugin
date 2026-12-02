@@ -6,12 +6,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/shuaipotian-joke/smartexcel-plugin.git"
+    "url": "https://github.com/linzi0u0/smartexcel-plugin.git"
   },
   "bugs": {
-    "url": "https://github.com/shuaipotian-joke/smartexcel-plugin/issues"
+    "url": "https://github.com/linzi0u0/smartexcel-plugin/issues"
   },
-  "homepage": "https://github.com/shuaipotian-joke/smartexcel-plugin#readme",
+  "homepage": "https://github.com/linzi0u0/smartexcel-plugin#readme",
   "type": "module",
   "scripts": {
     "dev": "wxt",
